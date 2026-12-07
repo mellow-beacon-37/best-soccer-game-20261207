@@ -1,8 +1,10 @@
 // Kickoff Clash — make.fun soccer entry (program/v1, node22).
-// ROUND 2 build: smarter AI (off-ball runs, diving keepers that save,
-// varied attacks), visual polish (crowd, confetti, pitch texture,
-// celebration), and gameplay depth (charged shots, sprint stamina,
-// pass-target indicator) — see game/index.html.
+// ROUND 4 build: penalty shootout on a draw (best of 5, then sudden
+// death, deterministic seeded rolls), full-time match-stats screen
+// (shots, shots on target, saves, possession %, corners), difficulty
+// select on the title screen (Casual / Normal / Pro scaling AI speed,
+// reaction and keeper ability), and WebAudio sound effects (kick thump,
+// goal cheer, UI click, M-key mute) — see game/index.html.
 // The grader runs `node /bot/main.ts` with MAKEFUN_OUTPUT_DIR set.
 // This entrypoint copies the self-contained game (game/index.html, no
 // network requests, no external assets) to the output directory as
@@ -12,7 +14,7 @@
 // byte-for-byte from the competition kit, used exactly as its header
 // directs). The copy is byte-for-byte deterministic: no clock, no
 // randomness, no network, no environment reads besides the output dir.
-import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +25,7 @@ const outDir: string = process.env.MAKEFUN_OUTPUT_DIR || join(here, "out");
 
 mkdirSync(outDir, { recursive: true });
 copyFileSync(join(here, "game", "index.html"), join(outDir, "index.html"));
-console.log("Kickoff Clash (round 2) written to " + join(outDir, "index.html"));
+console.log("Kickoff Clash (round 4) written to " + join(outDir, "index.html"));
 
 // Mirror game/ and screenshots/ into the output directory so the
 // scorer can recompute the dossier from exactly what was handed in.
@@ -64,10 +66,27 @@ console.log(
   "Dossier verified: " + written.length + " bytes, sha256 " + sha,
 );
 
-// Also log the shipped game file itself, so the round-2 build report can
+// Also log the shipped game file itself, so the round-4 build report can
 // quote its exact bytes + hash alongside the dossier.
 const gameBytes: Buffer = readFileSync(join(outDir, "index.html"));
 console.log(
   "Game verified: " + gameBytes.length + " bytes, sha256 " +
   createHash("sha256").update(gameBytes).digest("hex"),
 );
+
+// Round-4 revision: verify the dossier screenshots themselves before
+// declaring success — exactly 4, each under the vendor's 262144-byte cap.
+// (buildDossier would refuse an oversize image, but failing here names
+// the offending file instead of surfacing a cryptic dossier error.)
+const shotNames: string[] = readdirSync(join(outDir, "screenshots"))
+  .filter((n) => n.toLowerCase().endsWith(".png")).sort();
+if (shotNames.length !== 4) {
+  throw new Error("expected 4 screenshots, found " + shotNames.length);
+}
+for (const n of shotNames) {
+  const sz = statSync(join(outDir, "screenshots", n)).size;
+  console.log("Screenshot " + n + ": " + sz + " bytes");
+  if (sz >= 262144) {
+    throw new Error("screenshot " + n + " is " + sz + " bytes, over the 262144 cap");
+  }
+}

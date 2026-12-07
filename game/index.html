@@ -40,7 +40,9 @@
     <b>Move</b> WASD / Arrows &nbsp;&middot;&nbsp; <b>Sprint</b> Shift (stamina) &nbsp;&middot;&nbsp;
     <b>Shoot</b> hold Space to charge, release to shoot &nbsp;&middot;&nbsp; <b>Pass</b> X &nbsp;&middot;&nbsp;
     <b>Click pitch</b> run there / pass to that spot &nbsp;&middot;&nbsp;
-    <b>P</b> pause &nbsp;&middot;&nbsp; <b>R</b> restart &nbsp;&middot;&nbsp; <b>M</b> mute
+    <b>1/2/3</b> difficulty on the title screen &nbsp;&middot;&nbsp;
+    <b>P</b> pause &nbsp;&middot;&nbsp; <b>R</b> restart &nbsp;&middot;&nbsp; <b>M</b> mute &nbsp;&middot;&nbsp;
+    a draw goes to a penalty shootout
   </p>
 </div>
 <script>
@@ -64,12 +66,29 @@ const GOAL_DEPTH = 26;
 const MATCH_LEN = 120;                  // seconds
 const PLAYER_R = 13, BALL_R = 8;
 
+// ---- difficulty: scales red-AI speed/reaction and keeper ability --------
+const DIFF = {
+  casual: { label: "CASUAL", aiSpeed: 0.85, keeper: 0.85, saveChance: 0.45, react: 1.4, aggro: 0.7 },
+  normal: { label: "NORMAL", aiSpeed: 1.0, keeper: 1.0, saveChance: 0.7, react: 1.0, aggro: 1.0 },
+  pro:    { label: "PRO",    aiSpeed: 1.15, keeper: 1.2, saveChance: 0.9, react: 0.7, aggro: 1.3 },
+};
+function diffCfg() { return DIFF[S.difficulty] || DIFF.normal; }
+// deterministic LCG roll in [0,1): keeper saves + shootout draws use this,
+// never Math.random, so a shootout (and the scripted keeper test) replay
+// identically from the same match state. Reseeded in startMatch().
+function nextRoll() {
+  S.rngState = (S.rngState * 1664525 + 1013904223) >>> 0;
+  return S.rngState / 4294967296;
+}
+
 // ---- state ----------------------------------------------------------------
 const S = {
-  state: "title",        // title | play | goal | paused | fulltime
+  state: "title",        // title | play | goal | paused | fulltime | shootout
   clock: MATCH_LEN,
   scoreBlue: 0, scoreRed: 0,
   shotsBlue: 0, shotsRed: 0,
+  shotsOnTargetBlue: 0, shotsOnTargetRed: 0,
+  cornersBlue: 0, cornersRed: 0,
   possBlue: 0, possRed: 0,      // possession seconds
   goalTimer: 0, goalScorer: null,
   goalMsg: "",
@@ -83,6 +102,11 @@ const S = {
   stamina: 100, staminaLock: false, sprinting: false,
   savesBlue: 0, savesRed: 0,
   confetti: [],
+  difficulty: "normal",         // casual | normal | pro (title-screen select)
+  shootout: null,               // shootout state object, or null
+  shootoutWinner: null,         // "blue" | "red" once a shootout is decided
+  shootoutScore: "",            // e.g. "4 – 3" penalties tally
+  rngState: 987654321,          // deterministic LCG for keeper-save + shootout rolls
 };
 
 const ball = { x: CX, y: CY, vx: 0, vy: 0, dribbler: null, lastTouch: "blue", stealCd: 0, saveCd: 0 };
@@ -139,7 +163,44 @@ function goalSound() {
   beep(523, 0.14, "triangle", 0.14);
   setTimeout(() => beep(659, 0.14, "triangle", 0.14), 130);
   setTimeout(() => beep(784, 0.35, "triangle", 0.16), 260);
+  cheerSound();
 }
+// kick thump: a low sine that drops 110 -> 55 Hz (synthesized, no files)
+function kickThump() {
+  if (S.muted) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = "sine";
+    o.frequency.setValueAtTime(110, AC.currentTime);
+    o.frequency.exponentialRampToValueAtTime(55, AC.currentTime + 0.12);
+    g.gain.setValueAtTime(0.28, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.13);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + 0.14);
+  } catch (e) { /* audio unavailable: play silently */ }
+}
+// crowd cheer: filtered noise swell (synthesized, no files)
+function cheerSound() {
+  if (S.muted) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const len = Math.floor(AC.sampleRate * 0.9);
+    const buf = AC.createBuffer(1, len, AC.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = AC.createBufferSource(); src.buffer = buf;
+    const f = AC.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = 900; f.Q.value = 0.6;
+    const g = AC.createGain();
+    g.gain.setValueAtTime(0.0001, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.16, AC.currentTime + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.9);
+    src.connect(f); f.connect(g); g.connect(AC.destination);
+    src.start();
+  } catch (e) { /* audio unavailable: play silently */ }
+}
+// UI click blip
+function clickSound() { beep(800, 0.04, "square", 0.05); }
 
 // ---- helpers --------------------------------------------------------------
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
@@ -169,14 +230,17 @@ function makePlayers() {
   ];
   const redHome = blueHome.map(p => ({ x: PX1 - (p.x - PX0), y: p.y }));
   const list = [];
+  const cfg = diffCfg();
   for (let i = 0; i < 5; i++) {
     list.push({ team: "blue", role: i === 0 ? "GK" : i < 3 ? "DF" : i === 3 ? "MF" : "FW",
       num: i + 1, x: blueHome[i].x, y: blueHome[i].y, home: blueHome[i],
       vx: 0, vy: 0, fx: 1, fy: 0, speed: 205, runTx: 0, runTy: 0, runUntil: 0,
       atkStyle: "dribble", diving: false, actCd: 0, aiT: Math.random() });
+    // red AI speed scales with the selected difficulty (Casual 0.85x,
+    // Normal 1.0x, Pro 1.15x of the 198 base)
     list.push({ team: "red", role: i === 0 ? "GK" : i < 3 ? "DF" : i === 3 ? "MF" : "FW",
       num: i + 1, x: redHome[i].x, y: redHome[i].y, home: redHome[i],
-      vx: 0, vy: 0, fx: -1, fy: 0, speed: 198, runTx: 0, runTy: 0, runUntil: 0,
+      vx: 0, vy: 0, fx: -1, fy: 0, speed: 198 * cfg.aiSpeed, runTx: 0, runTy: 0, runUntil: 0,
       atkStyle: "dribble", diving: false, actCd: 0, aiT: Math.random() });
   }
   return list;
@@ -214,18 +278,23 @@ function resetPositions(kickoffTeam) {
 function startMatch() {
   S.scoreBlue = 0; S.scoreRed = 0; S.clock = MATCH_LEN;
   S.shotsBlue = 0; S.shotsRed = 0; S.possBlue = 0; S.possRed = 0;
+  S.shotsOnTargetBlue = 0; S.shotsOnTargetRed = 0;
+  S.cornersBlue = 0; S.cornersRed = 0;
   S.goalScorer = null; S.goalMsg = "";
   S.charging = false; S.charge = 0;
   S.stamina = 100; S.staminaLock = false; S.sprinting = false;
   S.savesBlue = 0; S.savesRed = 0; S.msg = ""; S.msgTimer = 0;
   S.confetti = [];
+  S.shootout = null; S.shootoutWinner = null; S.shootoutScore = "";
+  S.rngState = 987654321;   // reseed: keeper rolls + shootout replay identically
   S.kickoffTeam = "blue";
   resetPositions("blue");
   S.state = "play";
   whistle();
 }
 function onGoal(team) {
-  if (team === "blue") S.scoreBlue++; else S.scoreRed++;
+  if (team === "blue") { S.scoreBlue++; S.shotsOnTargetBlue++; }
+  else { S.scoreRed++; S.shotsOnTargetRed++; }
   S.goalScorer = team;
   S.goalMsg = team === "blue" ? "GOAL!  BLUE SCORES!" : "GOAL!  RED SCORES!";
   S.state = "goal"; S.goalTimer = 2.6;
@@ -246,14 +315,127 @@ function onGoal(team) {
   ball.vx = 0; ball.vy = 0; ball.dribbler = null;
 }
 function fullTime() {
+  // a draw at the whistle goes to a penalty shootout — no drawn matches
+  if (S.scoreBlue === S.scoreRed) { startShootout(); return; }
   S.state = "fulltime";
   whistle();
   setTimeout(whistle, 350);
 }
 function resultText() {
+  if (S.shootoutWinner === "blue") return "BLUE WINS ON PENALTIES!";
+  if (S.shootoutWinner === "red") return "RED WINS ON PENALTIES!";
   if (S.scoreBlue > S.scoreRed) return "BLUE WINS!";
   if (S.scoreRed > S.scoreBlue) return "RED WINS — better luck next time!";
   return "IT'S A DRAW!";
+}
+
+// ---- penalty shootout (best of 5, then sudden death) -----------------------
+// Deterministic: aim/dive/save draws come from the seeded LCG, so the same
+// match state replays the same shootout. Blue kicks are user-aimed
+// (Left/Right + Space); red kicks are automatic.
+function startShootout() {
+  // reseed: the shootout's aim/dive/save draws always start from the same
+  // seed, so the same match state replays the same shootout
+  S.rngState = 987654321;
+  S.shootout = {
+    blue: 0, red: 0, kicksBlue: 0, kicksRed: 0,
+    results: [],                    // [{team, scored}] in kick order
+    turn: "blue", phase: "aim", aim: 0, dive: 0, scored: false,
+    timer: 0, msg: "PENALTY SHOOTOUT — best of 5", sd: false, winner: null,
+    ballT: 0, ballFrom: { x: CX, y: CY }, ballTo: { x: CX, y: CY },
+    keeperX: 0, keeperY: CY,
+  };
+  S.state = "shootout";
+  setupShootoutKick();
+  whistle();
+}
+function shootoutGoalX(team) { return team === "blue" ? PX1 : PX0; }
+function setupShootoutKick() {
+  const so = S.shootout;
+  so.phase = "aim"; so.aim = 0; so.dive = 0; so.scored = false; so.ballT = 0;
+  so.timer = so.turn === "red" ? 0.9 : 0;   // red kicks auto-fire after a beat
+  so.msg = so.turn === "blue"
+    ? "YOUR PENALTY — aim with ◀ ▶, shoot with SPACE"
+    : "RED PENALTY — watch the keeper…";
+}
+function resolveShootoutKick() {
+  const so = S.shootout;
+  const cfg = diffCfg();
+  // red's aim is drawn; blue's aim is the player's choice
+  const aim = so.turn === "blue" ? so.aim : (nextRoll() < 0.33 ? -1 : nextRoll() < 0.5 ? 0 : 1);
+  const dive = nextRoll() < 0.33 ? -1 : nextRoll() < 0.5 ? 0 : 1;
+  so.aim = aim; so.dive = dive;
+  if (aim !== dive) {
+    so.scored = true;                    // keeper went the wrong way
+  } else {
+    // keeper guessed right: difficulty decides whether the save sticks
+    so.scored = nextRoll() >= cfg.saveChance;
+  }
+  const gx = shootoutGoalX(so.turn);
+  so.ballFrom = { x: gx - (so.turn === "blue" ? 200 : -200), y: CY };
+  so.ballTo = { x: gx, y: CY + aim * 52 };
+  so.keeperX = gx + (so.turn === "blue" ? -14 : 14);
+  so.keeperY = CY + dive * 52;
+  so.phase = "flight"; so.ballT = 0;
+  kickThump();
+}
+function finishShootoutKick() {
+  const so = S.shootout;
+  if (so.scored) {
+    if (so.turn === "blue") so.blue++; else so.red++;
+    // NB: shootout goals do NOT change the match score — the full-time
+    // screen shows "Final score 2 – 2" plus the "Penalties 3 – 2" line.
+    so.msg = "GOAL!  " + (so.turn === "blue" ? "BLUE" : "RED") + " SCORES THE PENALTY!";
+    goalSound();
+  } else {
+    so.msg = "SAVED!  The keeper guessed right!";
+    beep(300, 0.25, "triangle", 0.12);
+  }
+  if (so.turn === "blue") so.kicksBlue++; else so.kicksRed++;
+  so.results.push({ team: so.turn, scored: so.scored });
+  so.phase = "result"; so.timer = 1.2;
+  // decide the winner: early once the trailer cannot catch up, at 5
+  // rounds each, or after a sudden-death pair
+  const b = so.blue, r = so.red, kb = so.kicksBlue, kr = so.kicksRed;
+  const roundsDone = Math.min(kb, kr);
+  if (kb === kr) {
+    if (!so.sd && roundsDone >= 3 && roundsDone < 5 && Math.abs(b - r) > 5 - roundsDone) {
+      so.winner = b > r ? "blue" : "red";
+    } else if (!so.sd && roundsDone === 5) {
+      if (b !== r) so.winner = b > r ? "blue" : "red";
+      else { so.sd = true; so.msg += "  — SUDDEN DEATH!"; }
+    } else if (so.sd && roundsDone > 5 && b !== r) {
+      so.winner = b > r ? "blue" : "red";
+    }
+  }
+  if (so.winner) {
+    S.shootoutWinner = so.winner;
+    S.shootoutScore = so.blue + " – " + so.red;
+  }
+}
+function advanceShootout() {
+  const so = S.shootout;
+  if (so.winner) {
+    S.state = "fulltime";
+    whistle(); setTimeout(whistle, 350);
+    return;
+  }
+  so.turn = so.turn === "blue" ? "red" : "blue";
+  setupShootoutKick();
+}
+function updateShootout(dt) {
+  const so = S.shootout;
+  if (!so) return;
+  if (so.phase === "aim" && so.turn === "red") {
+    so.timer -= dt;
+    if (so.timer <= 0) resolveShootoutKick();
+  } else if (so.phase === "flight") {
+    so.ballT += dt / 0.45;
+    if (so.ballT >= 1) { so.ballT = 1; finishShootoutKick(); }
+  } else if (so.phase === "result") {
+    so.timer -= dt;
+    if (so.timer <= 0) advanceShootout();
+  }
 }
 
 // ---- actions ---------------------------------------------------------------
@@ -265,9 +447,9 @@ function shoot(p, power01) {
   const power = 400 + charge * 520 + Math.random() * 40;
   ball.vx = d.x * power; ball.vy = d.y * power;
   ball.dribbler = null; ball.lastTouch = p.team;
-  p.actCd = 1.1;  // a short recovery so the AI cannot machine-gun shots
+  p.actCd = 1.1 * diffCfg().react;  // Pro AI recovers faster, Casual slower
   if (p.team === "blue") S.shotsBlue++; else S.shotsRed++;
-  beep(180, 0.08, "square", 0.10);
+  kickThump();
 }
 function bestPassTarget(p) {
   // the most advanced teammate in the facing direction (drives the
@@ -302,7 +484,7 @@ function passBall(p, tx, ty) {
   const sp = clamp(dd * 2.2, 300, 520);
   ball.vx = d.x * sp; ball.vy = d.y * sp;
   ball.dribbler = null; ball.lastTouch = p.team;
-  p.actCd = 0.9;
+  p.actCd = 0.9 * diffCfg().react;
   beep(420, 0.06, "sine", 0.08);
 }
 function trySteal(p) {
@@ -364,9 +546,10 @@ function aiMove(p, dt) {
     const nearestFoe = Math.min(...players.filter(q => q.team !== p.team)
       .map(q => dist(q.x, q.y, p.x, p.y)));
     const style = p.atkStyle || "dribble";
+    const cfg = diffCfg();   // Pro AI shoots more often, Casual less
     if (p.actCd <= 0) {
       if (style === "longshot") {
-        if (goalDist < 430 && Math.random() < 0.6) { shoot(p, 0.9); return { x: 0, y: 0 }; }
+        if (goalDist < 430 && Math.random() < Math.min(0.95, 0.6 * cfg.aggro)) { shoot(p, 0.9); return { x: 0, y: 0 }; }
       } else if (style === "through") {
         let mate = null, best = -1e9;
         for (const q of players) {
@@ -381,7 +564,7 @@ function aiMove(p, dt) {
           return { x: 0, y: 0 };
         }
       }
-      if (goalDist < 300 && Math.random() < 0.5) { shoot(p, 0.75); return { x: 0, y: 0 }; }
+      if (goalDist < 300 && Math.random() < Math.min(0.95, 0.5 * cfg.aggro)) { shoot(p, 0.75); return { x: 0, y: 0 }; }
       if (nearestFoe < 55 && Math.random() < 0.35) { passBall(p); return { x: 0, y: 0 }; }
     }
     tx = gx; ty = CY + (p.y - CY) * 0.3; urgency = 0.9;
@@ -417,7 +600,9 @@ function aiMove(p, dt) {
 }
 function stepAI(p, dt) {
   const m = aiMove(p, dt);
-  const sp = p.speed * (ball.dribbler === p ? 0.82 : 1) * (p.diving ? 1.55 : 1);
+  // keeper dive speed scales with difficulty (Casual 0.85x, Pro 1.2x)
+  const diveMul = p.diving ? 1.55 * diffCfg().keeper : 1;
+  const sp = p.speed * (ball.dribbler === p ? 0.82 : 1) * diveMul;
   p.vx = m.x * sp; p.vy = m.y * sp;
   if (Math.abs(m.x) + Math.abs(m.y) > 0.05) { p.fx = m.x; p.fy = m.y; }
 }
@@ -518,14 +703,16 @@ function stepBall(dt) {
   if (ball.y < PY0 + BALL_R) { ball.y = PY0 + BALL_R; ball.vy = Math.abs(ball.vy) * 0.72; }
   if (ball.y > PY1 - BALL_R) { ball.y = PY1 - BALL_R; ball.vy = -Math.abs(ball.vy) * 0.72; }
 
-  // goal lines: inside the mouth -> GOAL, otherwise bounce
+  // goal lines: inside the mouth -> GOAL, otherwise bounce (+ corner count)
   const inMouth = ball.y > CY - GOAL_HALF && ball.y < CY + GOAL_HALF;
   if (ball.x < PX0 + BALL_R) {
     if (inMouth && ball.vx < 0) { onGoal("red"); return; }
+    if (!inMouth && ball.vx < -60) { S.cornersRed++; S.msg = "CORNER — RED"; S.msgTimer = 1.3; }
     ball.x = PX0 + BALL_R; ball.vx = Math.abs(ball.vx) * 0.72;
   }
   if (ball.x > PX1 - BALL_R) {
     if (inMouth && ball.vx > 0) { onGoal("blue"); return; }
+    if (!inMouth && ball.vx > 60) { S.cornersBlue++; S.msg = "CORNER — BLUE"; S.msgTimer = 1.3; }
     ball.x = PX1 - BALL_R; ball.vx = -Math.abs(ball.vx) * 0.72;
   }
   // goal posts: small bounce circles at the mouth corners
@@ -551,6 +738,13 @@ function stepBall(dt) {
       } else if (p.role === "GK" && ball.saveCd <= 0 &&
           ((p.team === "blue" && ball.vx < 0) || (p.team === "red" && ball.vx > 0)) &&
           Math.abs(ball.y - CY) < GOAL_HALF + 70) {
+        // A fast shot on goal reaches the keeper: the deterministic save
+        // roll (seeded LCG) decides whether the keeper holds it — the
+        // chance scales with difficulty (Casual .45 / Normal .70 / Pro .90).
+        // A failed roll lets the ball fly straight past into the goal
+        // (no parry, no deflection: this branch is taken, so the else
+        // below does not run); saveCd stops the same shot re-rolling.
+        if (nextRoll() >= diffCfg().saveChance) { ball.saveCd = 0.8; return; }
         // the keeper dives and parries a fast shot on goal — a save!
         // (only for balls actually heading at goal, so a cross-field
         // pass is not counted; saveCd stops one shot counting twice)
@@ -561,7 +755,8 @@ function stepBall(dt) {
         ball.saveCd = 0.8;
         ball.x = p.x + out * (PLAYER_R + BALL_R + 10);
         ball.y = clamp(ball.y, PY0 + BALL_R, PY1 - BALL_R);
-        if (p.team === "blue") S.savesBlue++; else S.savesRed++;
+        if (p.team === "blue") { S.savesBlue++; S.shotsOnTargetRed++; }
+        else { S.savesRed++; S.shotsOnTargetBlue++; }
         S.msg = "SAVE!"; S.msgTimer = 1.3;
         beep(700, 0.12, "triangle", 0.12);
       } else {
@@ -588,6 +783,7 @@ function switchControlTo(p) {
 // ---- main update ------------------------------------------------------------
 function update(dt) {
   S.time += dt;
+  if (S.state === "shootout") { updateShootout(dt); return; }
   if (S.state === "goal") {
     S.goalTimer -= dt;
     // confetti falls and fades during the celebration
@@ -733,6 +929,10 @@ function drawHUD() {
   ctx.fillStyle = "#b9d8c2"; ctx.font = "11px 'Segoe UI', Arial, sans-serif";
   ctx.fillText("SHOTS  " + S.shotsBlue + " – " + S.shotsRed, CW - 20, 25);
   ctx.fillText(S.state === "play" ? "LIVE" : S.state.toUpperCase(), CW - 20, 42);
+  // difficulty + mute state, bottom-right of the HUD strip
+  ctx.fillStyle = S.muted ? "#f87171" : "#b9d8c2";
+  ctx.font = "bold 10px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText(DIFF[S.difficulty].label + (S.muted ? "  •  MUTED (M)" : "  •  SOUND ON (M)"), CW - 20, 52);
   ctx.textAlign = "center";
 }
 function roundRect(x, y, w, h, r) {
@@ -844,6 +1044,96 @@ function drawBall() {
   ctx.beginPath(); ctx.arc(ball.x + 4, ball.y - 3, 1.4, 0, Math.PI * 2); ctx.fill();
   ctx.beginPath(); ctx.arc(ball.x, ball.y + 4.5, 1.4, 0, Math.PI * 2); ctx.fill();
 }
+// ---- penalty shootout rendering -------------------------------------------
+function drawShootout() {
+  const so = S.shootout;
+  if (!so) return;
+  const gx = shootoutGoalX(so.turn);           // goal being attacked
+  const dir = so.turn === "blue" ? 1 : -1;     // shot direction
+  const spotX = gx - dir * 200, spotY = CY;
+  // ball position: at the spot while aiming, flying to the target, then in
+  const bx = so.phase === "flight" || so.phase === "result"
+    ? so.ballFrom.x + (so.ballTo.x - so.ballFrom.x) * so.ballT
+    : spotX;
+  const by = so.phase === "flight" || so.phase === "result"
+    ? so.ballFrom.y + (so.ballTo.y - so.ballFrom.y) * so.ballT
+    : spotY;
+  // keeper: at the goal line, diving toward the dive side once kicked
+  const kx = so.phase === "aim" ? gx + (so.turn === "blue" ? -16 : 16) : so.keeperX;
+  const ky = so.phase === "aim" ? CY : CY + (so.keeperY - CY) * so.ballT;
+
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  // header: tally + round
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 30px 'Segoe UI', Arial, sans-serif";
+  const roundNo = Math.min(so.kicksBlue, so.kicksRed) + 1;
+  ctx.fillText("PENALTY SHOOTOUT" + (so.sd ? " — SUDDEN DEATH" : " — ROUND " + Math.min(roundNo, 5) + " OF 5"),
+    CX, PY0 + 30);
+  ctx.font = "bold 22px 'Segoe UI', Arial, sans-serif";
+  ctx.fillStyle = "#7db4ff";
+  ctx.fillText("BLUE " + so.blue, CX - 130, PY0 + 66);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("–", CX, PY0 + 66);
+  ctx.fillStyle = "#ff8a8a";
+  ctx.fillText(so.red + " RED", CX + 130, PY0 + 66);
+  // kick dots: one per kick taken (filled = scored, X = missed),
+  // blue row above the red row, in kick order
+  const blueRes = so.results.filter(k => k.team === "blue");
+  const redRes = so.results.filter(k => k.team === "red");
+  [{ list: blueRes, col: "#2563eb" }, { list: redRes, col: "#dc2626" }].forEach((row, ri) => {
+    const y = PY0 + 90 + ri * 16;
+    for (let i = 0; i < 5; i++) {
+      const x = CX - 36 + i * 18;
+      const k = row.list[i];
+      ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2);
+      if (!k) {
+        ctx.strokeStyle = "rgba(255,255,255,.5)"; ctx.lineWidth = 1.5; ctx.stroke();
+      } else if (k.scored) {
+        ctx.fillStyle = row.col; ctx.fill();
+      } else {
+        ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x - 4, y - 4); ctx.lineTo(x + 4, y + 4);
+        ctx.moveTo(x + 4, y - 4); ctx.lineTo(x - 4, y + 4);
+        ctx.stroke();
+      }
+    }
+  });
+  // kicker (the team taking the kick) at the spot, keeper in the goal
+  const kickerCol = so.turn === "blue" ? "#2563eb" : "#dc2626";
+  const keeperCol = so.turn === "blue" ? "#dc2626" : "#2563eb";
+  ctx.fillStyle = kickerCol;
+  ctx.beginPath(); ctx.arc(spotX - dir * 30, spotY, PLAYER_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(spotX - dir * 30, spotY, PLAYER_R, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = keeperCol;
+  ctx.beginPath(); ctx.arc(kx, ky, PLAYER_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#ffe14d"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(kx, ky, PLAYER_R, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#ffe14d"; ctx.font = "bold 9px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText("GK", kx, ky - PLAYER_R - 8);
+  // aim indicator while the player aims (three zones in the goal mouth)
+  if (so.phase === "aim" && so.turn === "blue") {
+    for (const a of [-1, 0, 1]) {
+      const ax = gx, ay = CY + a * 52;
+      ctx.strokeStyle = a === so.aim ? "#ffe14d" : "rgba(255,255,255,.45)";
+      ctx.lineWidth = a === so.aim ? 3.5 : 2;
+      ctx.beginPath(); ctx.arc(ax, ay, 16, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.fillStyle = "#ffe14d"; ctx.font = "bold 15px 'Segoe UI', Arial, sans-serif";
+    ctx.fillText("◀  ▶ to aim,  SPACE to shoot", CX, PY1 - 24);
+  }
+  // the ball
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(bx, by, BALL_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#222"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(bx, by, BALL_R, 0, Math.PI * 2); ctx.stroke();
+  // status message
+  ctx.fillStyle = so.phase === "result"
+    ? (so.scored ? "#7cfc9a" : "#ffb020")
+    : "#d8ffe2";
+  ctx.font = "bold 24px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText(so.msg, CX, PY1 - 58);
+}
 function overlayPanel(title, lines, foot) {
   ctx.fillStyle = "rgba(4,20,10,.78)";
   ctx.fillRect(0, 0, CW, CH);
@@ -866,23 +1156,32 @@ function render() {
   drawHUD();
   drawCrowd();
   drawPitch();
-  drawPassIndicator();
-  drawPlayers();
-  drawBall();
+  // the shootout is its own scene (kicker + keeper only) — the match
+  // players and ball stay hidden while penalties are taken
+  if (S.state !== "shootout") {
+    drawPassIndicator();
+    drawPlayers();
+    drawBall();
+  }
   if (S.msgTimer > 0 && S.state === "play") {
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillStyle = "#ffe14d"; ctx.font = "bold 22px 'Segoe UI', Arial, sans-serif";
     ctx.fillText(S.msg, CX, PY0 + 26);
   }
   if (S.state === "title") {
+    const diffLine = (d) => (S.difficulty === d ? "▶ " + DIFF[d].label + " ◀" : DIFF[d].label);
     overlayPanel("KICKOFF CLASH", [
       "5-a-side soccer — you are BLUE, attacking the right goal.",
       "Outscore the red AI before the 2:00 clock runs out.",
       "Move: WASD / Arrows  •  Sprint: Shift (drains stamina)  •  Pass: X",
       "Hold SPACE to charge a shot, release to shoot — full power beats the keeper!",
       "Click the pitch to run there — click while you have the ball to pass there.",
-      "First to the most goals when the whistle blows wins.",
+      "A draw at full time goes to a penalty shootout — no drawn matches.",
+      "Difficulty:  " + diffLine("casual") + "    " + diffLine("normal") + "    " + diffLine("pro"),
+      "Press 1 / 2 / 3 or ↑ ↓ to pick a difficulty.  M mutes sound.",
     ], "▶  Press ENTER or CLICK to kick off  ◀");
+  } else if (S.state === "shootout") {
+    drawShootout();
   } else if (S.state === "goal") {
     // confetti over the celebration
     for (const c of S.confetti) {
@@ -912,13 +1211,19 @@ function render() {
   } else if (S.state === "fulltime") {
     const tot = Math.max(1, S.possBlue + S.possRed);
     const possPct = Math.round(100 * S.possBlue / tot);
-    overlayPanel("FULL TIME — " + resultText(), [
+    const lines = [
       "Final score:  BLUE " + S.scoreBlue + "  –  " + S.scoreRed + " RED",
       "Shots:  BLUE " + S.shotsBlue + "  –  " + S.shotsRed + " RED",
+      "Shots on target:  BLUE " + S.shotsOnTargetBlue + "  –  " + S.shotsOnTargetRed + " RED",
       "Saves:  BLUE " + S.savesBlue + "  –  " + S.savesRed + " RED",
+      "Corners:  BLUE " + S.cornersBlue + "  –  " + S.cornersRed + " RED",
       "Possession:  BLUE " + possPct + "%  –  RED " + (100 - possPct) + "%",
-      "Thanks for playing Kickoff Clash!",
-    ], "Press R to play again");
+    ];
+    if (S.shootoutWinner) {
+      lines.push("Penalties:  BLUE " + S.shootoutScore + " RED  (" + DIFF[S.difficulty].label + ")");
+    }
+    lines.push("Thanks for playing Kickoff Clash!");
+    overlayPanel("FULL TIME — " + resultText(), lines, "Press R to play again");
   }
 }
 
@@ -928,7 +1233,7 @@ function canvasPos(e) {
   return { x: (e.clientX - r.left) * CW / r.width, y: (e.clientY - r.top) * CH / r.height };
 }
 canvas.addEventListener("mousedown", (e) => {
-  beep(600, 0.04, "sine", 0.05);
+  clickSound();
   if (S.state === "title") { startMatch(); return; }
   if (S.state === "fulltime") { startMatch(); return; }
   if (S.state !== "play") return;
@@ -941,13 +1246,37 @@ window.addEventListener("keydown", (e) => {
   if (e.repeat) return;
   keys[e.code] = true;
   if (e.code === "Enter" && (S.state === "title" || S.state === "fulltime")) { startMatch(); return; }
-  if (e.code === "KeyR" && (S.state === "play" || S.state === "paused" || S.state === "fulltime" || S.state === "goal")) { startMatch(); return; }
+  if (e.code === "KeyR" && (S.state === "play" || S.state === "paused" || S.state === "fulltime" || S.state === "goal" || S.state === "shootout")) { startMatch(); return; }
   if (e.code === "KeyP" || e.code === "Escape") {
     if (S.state === "play") { S.state = "paused"; }
     else if (S.state === "paused") { S.state = "play"; }
     return;
   }
-  if (e.code === "KeyM") { S.muted = !S.muted; return; }
+  if (e.code === "KeyM") { S.muted = !S.muted; clickSound(); return; }
+  // title screen: pick a difficulty (1/2/3 or up/down to cycle)
+  if (S.state === "title") {
+    const order = ["casual", "normal", "pro"];
+    if (e.code === "Digit1") { S.difficulty = "casual"; clickSound(); return; }
+    if (e.code === "Digit2") { S.difficulty = "normal"; clickSound(); return; }
+    if (e.code === "Digit3") { S.difficulty = "pro"; clickSound(); return; }
+    if (e.code === "ArrowUp" || e.code === "ArrowDown") {
+      const i = order.indexOf(S.difficulty);
+      S.difficulty = order[(i + (e.code === "ArrowDown" ? 1 : order.length - 1)) % order.length];
+      clickSound(); return;
+    }
+    return;
+  }
+  // shootout: aim with Left/Right, shoot with Space (blue kicks only;
+  // red kicks fire automatically). R restarts the whole match.
+  if (S.state === "shootout") {
+    const so = S.shootout;
+    if (so && so.turn === "blue" && so.phase === "aim") {
+      if (e.code === "ArrowLeft" || e.code === "KeyA") { so.aim = Math.max(-1, so.aim - 1); clickSound(); return; }
+      if (e.code === "ArrowRight" || e.code === "KeyD") { so.aim = Math.min(1, so.aim + 1); clickSound(); return; }
+      if (e.code === "Space") { resolveShootoutKick(); return; }
+    }
+    return;
+  }
   if (S.state !== "play") return;
   // hold Space to charge a shot, release to shoot
   if (e.code === "Space" && controlled && ball.dribbler === controlled && !S.charging) {
@@ -990,6 +1319,10 @@ window.__game = {
   get ballSpeed() { return Math.hypot(ball.vx, ball.vy); },
   get shotsBlue() { return S.shotsBlue; },
   get shotsRed() { return S.shotsRed; },
+  get shotsOnTargetBlue() { return S.shotsOnTargetBlue; },
+  get shotsOnTargetRed() { return S.shotsOnTargetRed; },
+  get cornersBlue() { return S.cornersBlue; },
+  get cornersRed() { return S.cornersRed; },
   get stamina() { return S.stamina; },
   get charge() { return S.charge; },
   get charging() { return S.charging; },
@@ -998,6 +1331,19 @@ window.__game = {
   get confetti() { return S.confetti.length; },
   get controlledNum() { return controlled ? controlled.num : null; },
   get dribbler() { return ball.dribbler ? ball.dribbler.team + "#" + ball.dribbler.num : null; },
+  get difficulty() { return S.difficulty; },
+  get aiSpeed() { const r = players.find(p => p.team === "red" && p.role === "FW"); return r ? r.speed : null; },
+  get keeperSaveChance() { return diffCfg().saveChance; },
+  get muted() { return S.muted; },
+  get shootout() {
+    if (!S.shootout) return null;
+    const so = S.shootout;
+    return { turn: so.turn, phase: so.phase, blue: so.blue, red: so.red,
+      kicksBlue: so.kicksBlue, kicksRed: so.kicksRed, sd: so.sd,
+      winner: so.winner, aim: so.aim, msg: so.msg };
+  },
+  get shootoutWinner() { return S.shootoutWinner; },
+  get shootoutScore() { return S.shootoutScore; },
   debug: {
     start() { startMatch(); },
     setClock(s) { S.clock = s; },
@@ -1005,6 +1351,12 @@ window.__game = {
     forceGoal(team) { onGoal(team); },
     teleportBall(x, y) { ball.dribbler = null; ball.x = x; ball.y = y; ball.vx = 0; ball.vy = 0; },
     setBall(x, y, vx, vy) { ball.dribbler = null; ball.x = x; ball.y = y; ball.vx = vx; ball.vy = vy; },
+    setDifficulty(d) { if (DIFF[d]) { S.difficulty = d; } },
+    forceDraw() { S.scoreBlue = 2; S.scoreRed = 2; S.clock = 2; },
+    shootoutKick(aim) {
+      const so = S.shootout;
+      if (so && so.turn === "blue" && so.phase === "aim") { so.aim = aim; resolveShootoutKick(); }
+    },
   },
 };
 </script>
