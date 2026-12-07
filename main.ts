@@ -1,4 +1,8 @@
 // Kickoff Clash — make.fun soccer entry (program/v1, node22).
+// ROUND 2 build: smarter AI (off-ball runs, diving keepers that save,
+// varied attacks), visual polish (crowd, confetti, pitch texture,
+// celebration), and gameplay depth (charged shots, sprint stamina,
+// pass-target indicator) — see game/index.html.
 // The grader runs `node /bot/main.ts` with MAKEFUN_OUTPUT_DIR set.
 // This entrypoint copies the self-contained game (game/index.html, no
 // network requests, no external assets) to the output directory as
@@ -19,7 +23,7 @@ const outDir: string = process.env.MAKEFUN_OUTPUT_DIR || join(here, "out");
 
 mkdirSync(outDir, { recursive: true });
 copyFileSync(join(here, "game", "index.html"), join(outDir, "index.html"));
-console.log("Kickoff Clash written to " + join(outDir, "index.html"));
+console.log("Kickoff Clash (round 2) written to " + join(outDir, "index.html"));
 
 // Mirror game/ and screenshots/ into the output directory so the
 // scorer can recompute the dossier from exactly what was handed in.
@@ -58,4 +62,12 @@ if (!written.equals(Buffer.from(recheck))) {
 const sha = createHash("sha256").update(written).digest("hex");
 console.log(
   "Dossier verified: " + written.length + " bytes, sha256 " + sha,
+);
+
+// Also log the shipped game file itself, so the round-2 build report can
+// quote its exact bytes + hash alongside the dossier.
+const gameBytes: Buffer = readFileSync(join(outDir, "index.html"));
+console.log(
+  "Game verified: " + gameBytes.length + " bytes, sha256 " +
+  createHash("sha256").update(gameBytes).digest("hex"),
 );

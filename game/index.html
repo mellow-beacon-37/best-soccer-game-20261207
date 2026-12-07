@@ -37,8 +37,8 @@
   <p id="sub">Top-down 2D soccer &middot; 5-a-side &middot; 2-minute match &middot; beat the red AI</p>
   <canvas id="game" width="960" height="660"></canvas>
   <p id="hint">
-    <b>Move</b> WASD / Arrows &nbsp;&middot;&nbsp; <b>Sprint</b> Shift &nbsp;&middot;&nbsp;
-    <b>Shoot</b> Space &nbsp;&middot;&nbsp; <b>Pass</b> X &nbsp;&middot;&nbsp;
+    <b>Move</b> WASD / Arrows &nbsp;&middot;&nbsp; <b>Sprint</b> Shift (stamina) &nbsp;&middot;&nbsp;
+    <b>Shoot</b> hold Space to charge, release to shoot &nbsp;&middot;&nbsp; <b>Pass</b> X &nbsp;&middot;&nbsp;
     <b>Click pitch</b> run there / pass to that spot &nbsp;&middot;&nbsp;
     <b>P</b> pause &nbsp;&middot;&nbsp; <b>R</b> restart &nbsp;&middot;&nbsp; <b>M</b> mute
   </p>
@@ -79,9 +79,13 @@ const S = {
   kickoffTeam: "blue",          // team that kicks off next
   msg: "",
   msgTimer: 0,
+  charge: 0, charging: false,   // shot-power charge (hold Space)
+  stamina: 100, staminaLock: false, sprinting: false,
+  savesBlue: 0, savesRed: 0,
+  confetti: [],
 };
 
-const ball = { x: CX, y: CY, vx: 0, vy: 0, dribbler: null, lastTouch: "blue", stealCd: 0 };
+const ball = { x: CX, y: CY, vx: 0, vy: 0, dribbler: null, lastTouch: "blue", stealCd: 0, saveCd: 0 };
 let players = [];
 let controlled = null;          // blue outfield player under user control
 let moveTarget = null;          // {x,y} from a mouse click
@@ -90,6 +94,31 @@ let aiTick = 0;
 const keys = {};
 const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
+
+// ---- deterministic decoration (seeded LCG — identical on every load) -----
+function lcg(seed) { let s = seed; return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
+// crowd dots in the stands (the margins around the pitch), with a wave phase
+const crowdDots = (() => {
+  const r = lcg(20261208);
+  const cols = ["#f2c14e", "#e74c3c", "#3498db", "#f5f5f5", "#2ecc71", "#e67e22", "#9b59b6"];
+  const dots = [];
+  for (let x = 8; x < CW - 8; x += 9) {
+    dots.push({ x, y: 62 + r() * 10, c: cols[(r() * cols.length) | 0], ph: r() * 6.28 });
+    dots.push({ x, y: 646 + r() * 10, c: cols[(r() * cols.length) | 0], ph: r() * 6.28 });
+  }
+  for (let y = 84; y < PY1 - 4; y += 10) {
+    dots.push({ x: 6 + r() * 16, y, c: cols[(r() * cols.length) | 0], ph: r() * 6.28 });
+    dots.push({ x: 934 + r() * 16, y, c: cols[(r() * cols.length) | 0], ph: r() * 6.28 });
+  }
+  return dots;
+})();
+// faint pitch speckles for a richer grass texture
+const speckles = (() => {
+  const r = lcg(777);
+  const s = [];
+  for (let i = 0; i < 260; i++) s.push({ x: PX0 + r() * PW, y: PY0 + r() * PH, a: 0.03 + r() * 0.05 });
+  return s;
+})();
 
 // ---- audio (tiny WebAudio blips; created on first gesture) ----------------
 let AC = null;
@@ -120,6 +149,14 @@ function fmtClock(s) {
   s = Math.max(0, Math.ceil(s));
   return String(Math.floor(s / 60)) + ":" + String(s % 60).padStart(2, "0");
 }
+function pickAttackStyle() {
+  // the AI varies its attacks instead of one pattern
+  const r = Math.random();
+  if (r < 0.3) return "dribble";
+  if (r < 0.55) return "through";
+  if (r < 0.8) return "cross";
+  return "longshot";
+}
 
 // ---- teams ----------------------------------------------------------------
 function makePlayers() {
@@ -135,10 +172,12 @@ function makePlayers() {
   for (let i = 0; i < 5; i++) {
     list.push({ team: "blue", role: i === 0 ? "GK" : i < 3 ? "DF" : i === 3 ? "MF" : "FW",
       num: i + 1, x: blueHome[i].x, y: blueHome[i].y, home: blueHome[i],
-      vx: 0, vy: 0, fx: 1, fy: 0, speed: 205, aiT: Math.random() });
+      vx: 0, vy: 0, fx: 1, fy: 0, speed: 205, runTx: 0, runTy: 0, runUntil: 0,
+      atkStyle: "dribble", diving: false, actCd: 0, aiT: Math.random() });
     list.push({ team: "red", role: i === 0 ? "GK" : i < 3 ? "DF" : i === 3 ? "MF" : "FW",
       num: i + 1, x: redHome[i].x, y: redHome[i].y, home: redHome[i],
-      vx: 0, vy: 0, fx: -1, fy: 0, speed: 198, aiT: Math.random() });
+      vx: 0, vy: 0, fx: -1, fy: 0, speed: 198, runTx: 0, runTy: 0, runUntil: 0,
+      atkStyle: "dribble", diving: false, actCd: 0, aiT: Math.random() });
   }
   return list;
 }
@@ -176,6 +215,10 @@ function startMatch() {
   S.scoreBlue = 0; S.scoreRed = 0; S.clock = MATCH_LEN;
   S.shotsBlue = 0; S.shotsRed = 0; S.possBlue = 0; S.possRed = 0;
   S.goalScorer = null; S.goalMsg = "";
+  S.charging = false; S.charge = 0;
+  S.stamina = 100; S.staminaLock = false; S.sprinting = false;
+  S.savesBlue = 0; S.savesRed = 0; S.msg = ""; S.msgTimer = 0;
+  S.confetti = [];
   S.kickoffTeam = "blue";
   resetPositions("blue");
   S.state = "play";
@@ -188,6 +231,18 @@ function onGoal(team) {
   S.state = "goal"; S.goalTimer = 2.6;
   S.kickoffTeam = team === "blue" ? "red" : "blue";  // conceding team kicks off
   goalSound();
+  // goal celebration: confetti bursts out of the goal that was scored in
+  S.confetti = [];
+  const gx0 = team === "blue" ? PX1 : PX0;
+  for (let i = 0; i < 90; i++) {
+    S.confetti.push({
+      x: gx0, y: CY + (Math.random() - 0.5) * 150,
+      vx: (team === "blue" ? -1 : 1) * (40 + Math.random() * 220) + (Math.random() - 0.5) * 80,
+      vy: -80 - Math.random() * 240,
+      c: ["#ffe14d", "#ffffff", "#7db4ff", "#ff8a8a", "#7cfc9a"][i % 5],
+      life: 1.6 + Math.random() * 0.9, s: 3 + Math.random() * 4,
+    });
+  }
   ball.vx = 0; ball.vy = 0; ball.dribbler = null;
 }
 function fullTime() {
@@ -202,15 +257,30 @@ function resultText() {
 }
 
 // ---- actions ---------------------------------------------------------------
-function shoot(p) {
+function shoot(p, power01) {
   if (ball.dribbler !== p) return;
   const gx = oppGoalX(p.team), gy = CY + (p.y - CY) * 0.15;
   const d = norm(gx - p.x, gy - p.y);
-  const power = 640 + Math.random() * 60;
+  const charge = power01 === undefined ? 0.55 : clamp(power01, 0, 1);
+  const power = 400 + charge * 520 + Math.random() * 40;
   ball.vx = d.x * power; ball.vy = d.y * power;
   ball.dribbler = null; ball.lastTouch = p.team;
+  p.actCd = 1.1;  // a short recovery so the AI cannot machine-gun shots
   if (p.team === "blue") S.shotsBlue++; else S.shotsRed++;
   beep(180, 0.08, "square", 0.10);
+}
+function bestPassTarget(p) {
+  // the most advanced teammate in the facing direction (drives the
+  // on-screen pass indicator as well as the X pass)
+  let target = null, bd = -1e9;
+  for (const q of players) {
+    if (q.team !== p.team || q === p || q.role === "GK") continue;
+    const adv = (q.x - p.x) * attackDir(p.team) + (q.y - p.y) * 0.2;
+    const dd = dist(q.x, q.y, p.x, p.y);
+    if (adv > 40 && adv - dd * 0.4 > bd) { bd = adv - dd * 0.4; target = q; }
+  }
+  if (!target) target = nearestOutfield(p.team, p.x + attackDir(p.team) * 200, p.y);
+  return target;
 }
 function passBall(p, tx, ty) {
   if (ball.dribbler !== p) return;
@@ -224,15 +294,7 @@ function passBall(p, tx, ty) {
       if (d < bd) { bd = d; target = q; }
     }
   } else {
-    // pass to the most advanced teammate in the facing direction
-    let bd = -1e9;
-    for (const q of players) {
-      if (q.team !== p.team || q === p || q.role === "GK") continue;
-      const adv = (q.x - p.x) * attackDir(p.team) + (q.y - p.y) * 0.2;
-      const dd = dist(q.x, q.y, p.x, p.y);
-      if (adv > 40 && adv - dd * 0.4 > bd) { bd = adv - dd * 0.4; target = q; }
-    }
-    if (!target) target = nearestOutfield(p.team, p.x + attackDir(p.team) * 200, p.y);
+    target = bestPassTarget(p);
   }
   if (!target) return;
   const d = norm(target.x - p.x, target.y - p.y);
@@ -240,6 +302,7 @@ function passBall(p, tx, ty) {
   const sp = clamp(dd * 2.2, 300, 520);
   ball.vx = d.x * sp; ball.vy = d.y * sp;
   ball.dribbler = null; ball.lastTouch = p.team;
+  p.actCd = 0.9;
   beep(420, 0.06, "sine", 0.08);
 }
 function trySteal(p) {
@@ -269,19 +332,58 @@ function aiMove(p, dt) {
   let tx = p.home.x, ty = p.home.y, urgency = 0.55;
 
   if (p.role === "GK") {
+    // a keeper who collects the ball distributes it upfield quickly
+    if (iHaveIt) {
+      if (p.actCd <= 0 && Math.random() < 0.25) passBall(p);
+      return { x: 0, y: 0 };
+    }
     // track the ball along the goal line, rush out on close slow balls
     tx = myGoal + dir * 42;
     ty = clamp(ball.y, CY - GOAL_HALF - 10, CY + GOAL_HALF + 10);
     const bd = dist(ball.x, ball.y, myGoal, CY);
-    if (bd < 170 && Math.abs(ball.vx) < 320) { tx = ball.x; ty = ball.y; urgency = 1; }
-    else urgency = 0.8;
+    const ballSpeed = Math.hypot(ball.vx, ball.vy);
+    const shotAtMe = ballSpeed > 260 &&
+      ((p.team === "blue" && ball.vx < 0) || (p.team === "red" && ball.vx > 0));
+    if (shotAtMe && bd < 300) {
+      // DIVE: cut across to the ball's predicted line at the goal mouth
+      const t = clamp((myGoal - ball.x) / (ball.vx || 1), 0, 1.2);
+      const iy = ball.y + ball.vy * t;
+      tx = myGoal + dir * 30;
+      ty = clamp(iy, CY - GOAL_HALF - 30, CY + GOAL_HALF + 30);
+      urgency = 1.4; p.diving = true;
+    } else {
+      p.diving = false;
+      if (bd < 170 && Math.abs(ball.vx) < 320) { tx = ball.x; ty = ball.y; urgency = 1; }
+      else urgency = 0.8;
+    }
   } else if (iHaveIt) {
-    // dribble toward goal, shoot in range, pass if crowded
+    // attack with variety: dribble, through ball, cross or long shot.
+    // shoot/pass decisions wait out the recovery cooldown (actCd), so
+    // attacks stay deliberate instead of machine-gun shots.
     const goalDist = dist(p.x, p.y, gx, CY);
     const nearestFoe = Math.min(...players.filter(q => q.team !== p.team)
       .map(q => dist(q.x, q.y, p.x, p.y)));
-    if (goalDist < 300 && Math.random() < 0.5) { shoot(p); return { x: 0, y: 0 }; }
-    if (nearestFoe < 55 && Math.random() < 0.35) { passBall(p); return { x: 0, y: 0 }; }
+    const style = p.atkStyle || "dribble";
+    if (p.actCd <= 0) {
+      if (style === "longshot") {
+        if (goalDist < 430 && Math.random() < 0.6) { shoot(p, 0.9); return { x: 0, y: 0 }; }
+      } else if (style === "through") {
+        let mate = null, best = -1e9;
+        for (const q of players) {
+          if (q.team !== p.team || q === p || q.role === "GK") continue;
+          const adv = (q.x - p.x) * dir;
+          if (adv > best) { best = adv; mate = q; }
+        }
+        if (mate && Math.random() < 0.5) { passBall(p, mate.x + dir * 150, mate.y); return { x: 0, y: 0 }; }
+      } else if (style === "cross") {
+        if (Math.abs(p.y - CY) > 110 && goalDist < 420 && Math.random() < 0.5) {
+          passBall(p, gx - dir * 70, CY + (p.y > CY ? -55 : 55));
+          return { x: 0, y: 0 };
+        }
+      }
+      if (goalDist < 300 && Math.random() < 0.5) { shoot(p, 0.75); return { x: 0, y: 0 }; }
+      if (nearestFoe < 55 && Math.random() < 0.35) { passBall(p); return { x: 0, y: 0 }; }
+    }
     tx = gx; ty = CY + (p.y - CY) * 0.3; urgency = 0.9;
   } else if (foeHasIt) {
     const carrier = ball.dribbler;
@@ -294,10 +396,14 @@ function aiMove(p, dt) {
       urgency = 0.7;
     }
   } else if (mateHasIt) {
-    // spread out ahead of the carrier
-    tx = clamp(p.home.x + dir * 120, PX0 + 40, PX1 - 40);
-    ty = clamp(p.home.y + (ball.y - CY) * 0.35, PY0 + 30, PY1 - 30);
-    urgency = 0.6;
+    // off-ball runs: dart into open space ahead of the carrier, then
+    // pick a fresh run when the old one expires
+    if (S.time > p.runUntil) {
+      p.runTx = clamp(p.home.x + dir * (140 + Math.random() * 160), PX0 + 40, PX1 - 40);
+      p.runTy = clamp(CY + (Math.random() - 0.5) * 340, PY0 + 30, PY1 - 30);
+      p.runUntil = S.time + 1.4 + Math.random() * 1.4;
+    }
+    tx = p.runTx; ty = p.runTy; urgency = 0.85;
   } else if (ballLoose) {
     const iAmClosest = players.filter(q => q.team === p.team && q.role !== "GK")
       .every(q => dist(q.x, q.y, ball.x, ball.y) >= dist(p.x, p.y, ball.x, ball.y) - 1);
@@ -311,7 +417,7 @@ function aiMove(p, dt) {
 }
 function stepAI(p, dt) {
   const m = aiMove(p, dt);
-  const sp = p.speed * (ball.dribbler === p ? 0.82 : 1);
+  const sp = p.speed * (ball.dribbler === p ? 0.82 : 1) * (p.diving ? 1.55 : 1);
   p.vx = m.x * sp; p.vy = m.y * sp;
   if (Math.abs(m.x) + Math.abs(m.y) > 0.05) { p.fx = m.x; p.fy = m.y; }
 }
@@ -328,11 +434,18 @@ function stepControlled(dt) {
   if (ix || iy) {
     moveTarget = null;
     const d = norm(ix, iy);
-    const sprint = (keys["ShiftLeft"] || keys["ShiftRight"]) ? 1.35 : 1;
+    let sprinting = (keys["ShiftLeft"] || keys["ShiftRight"]) && S.stamina > 0 && !S.staminaLock;
+    if (sprinting) {
+      S.stamina -= 42 * dt;
+      if (S.stamina <= 0) { S.stamina = 0; S.staminaLock = true; sprinting = false; }
+    }
+    S.sprinting = sprinting;
+    const sprint = sprinting ? 1.35 : 1;
     const sp = p.speed * sprint * (ball.dribbler === p ? 0.82 : 1);
     p.vx = d.x * sp; p.vy = d.y * sp;
     p.fx = d.x; p.fy = d.y;
   } else if (moveTarget) {
+    S.sprinting = false;
     const dd = dist(moveTarget.x, moveTarget.y, p.x, p.y);
     if (dd < 10) { moveTarget = null; p.vx = 0; p.vy = 0; }
     else {
@@ -341,12 +454,25 @@ function stepControlled(dt) {
       p.vx = d.x * sp; p.vy = d.y * sp;
       p.fx = d.x; p.fy = d.y;
     }
-  } else { p.vx = 0; p.vy = 0; }
+  } else {
+    S.sprinting = false;
+    // idle assist: with no input, the selected player chases a loose or
+    // opponent-held ball instead of standing still while it rolls past
+    if (!ball.dribbler || ball.dribbler.team === "red") {
+      if (dist(ball.x, ball.y, p.x, p.y) > 24) {
+        const d = norm(ball.x - p.x, ball.y - p.y);
+        const sp = p.speed;
+        p.vx = d.x * sp; p.vy = d.y * sp;
+        p.fx = d.x; p.fy = d.y;
+      } else { p.vx = 0; p.vy = 0; }
+    } else { p.vx = 0; p.vy = 0; }
+  }
 }
 
 // ---- physics ---------------------------------------------------------------
 function stepPlayers(dt) {
   for (const p of players) {
+    if (p.actCd > 0) p.actCd -= dt;
     p.x += p.vx * dt; p.y += p.vy * dt;
     // keep inside the pitch (goalkeepers may step into the goal mouth area)
     p.x = clamp(p.x, PX0 + PLAYER_R, PX1 - PLAYER_R);
@@ -374,6 +500,7 @@ function stepPlayers(dt) {
 }
 function stepBall(dt) {
   if (ball.stealCd > 0) ball.stealCd -= dt;
+  if (ball.saveCd > 0) ball.saveCd -= dt;
   if (ball.dribbler) {
     const p = ball.dribbler;
     ball.x = p.x + p.fx * (PLAYER_R + BALL_R + 2);
@@ -414,12 +541,29 @@ function stepBall(dt) {
   // players meet a loose ball: trap it (slow balls) or deflect it (fast balls)
   for (const p of players) {
     const d = dist(p.x, p.y, ball.x, ball.y);
-    if (d < PLAYER_R + BALL_R + 1) {
+    if (d < PLAYER_R + BALL_R + (p.role === "GK" ? 12 : 1)) {
       const speed = Math.hypot(ball.vx, ball.vy);
       if (speed < 300) {
         ball.dribbler = p; ball.lastTouch = p.team;
+        if (p.team === "red") p.atkStyle = pickAttackStyle();
         if (p.team === "blue") switchControlTo(p);
         beep(500, 0.03, "sine", 0.04);
+      } else if (p.role === "GK" && ball.saveCd <= 0 &&
+          ((p.team === "blue" && ball.vx < 0) || (p.team === "red" && ball.vx > 0)) &&
+          Math.abs(ball.y - CY) < GOAL_HALF + 70) {
+        // the keeper dives and parries a fast shot on goal — a save!
+        // (only for balls actually heading at goal, so a cross-field
+        // pass is not counted; saveCd stops one shot counting twice)
+        const out = attackDir(p.team);
+        ball.vx = out * (380 + Math.random() * 120);
+        ball.vy = (ball.y - CY) * 1.4 + (Math.random() - 0.5) * 180;
+        ball.lastTouch = p.team;
+        ball.saveCd = 0.8;
+        ball.x = p.x + out * (PLAYER_R + BALL_R + 10);
+        ball.y = clamp(ball.y, PY0 + BALL_R, PY1 - BALL_R);
+        if (p.team === "blue") S.savesBlue++; else S.savesRed++;
+        S.msg = "SAVE!"; S.msgTimer = 1.3;
+        beep(700, 0.12, "triangle", 0.12);
       } else {
         // deflection: ball bounces off the player
         const nx = (ball.x - p.x) / (d || 1), ny = (ball.y - p.y) / (d || 1);
@@ -446,6 +590,11 @@ function update(dt) {
   S.time += dt;
   if (S.state === "goal") {
     S.goalTimer -= dt;
+    // confetti falls and fades during the celebration
+    for (const c of S.confetti) {
+      c.vy += 320 * dt; c.x += c.vx * dt; c.y += c.vy * dt; c.life -= dt;
+    }
+    S.confetti = S.confetti.filter(c => c.life > 0 && c.y < CH + 10);
     // players drift back toward formation during the celebration
     for (const p of players) { p.x += (p.home.x - p.x) * dt * 0.8; p.y += (p.home.y - p.y) * dt * 0.8; }
     if (S.goalTimer <= 0) { resetPositions(S.kickoffTeam); S.state = "play"; whistle(); }
@@ -455,6 +604,15 @@ function update(dt) {
 
   S.clock -= dt;
   if (S.clock <= 0) { S.clock = 0; fullTime(); return; }
+  if (S.msgTimer > 0) S.msgTimer -= dt;
+  // shot-power charge builds while Space is held; cancel if the ball is lost
+  if (S.charging) {
+    S.charge = Math.min(1, S.charge + dt / 0.9);
+    if (ball.dribbler !== controlled) { S.charging = false; S.charge = 0; }
+  }
+  // stamina: drains while sprinting, recovers otherwise
+  if (!S.sprinting) S.stamina = Math.min(100, S.stamina + 24 * dt);
+  if (S.staminaLock && S.stamina >= 30) S.staminaLock = false;
   if (ball.dribbler) {
     if (ball.dribbler.team === "blue") S.possBlue += dt; else S.possRed += dt;
   } else if (ball.lastTouch === "blue") S.possBlue += dt * 0.5;
@@ -481,6 +639,18 @@ function drawPitch() {
   for (let i = 0; i < 10; i++) {
     ctx.fillStyle = i % 2 ? "#2f9e44" : "#2b8f3e";
     ctx.fillRect(PX0 + i * PW / 10, PY0, PW / 10 + 1, PH);
+  }
+  // speckles + a faint diagonal mow sheen for richer grass
+  for (const s of speckles) {
+    ctx.fillStyle = "rgba(0,0,0," + s.a + ")";
+    ctx.fillRect(s.x, s.y, 2, 2);
+  }
+  ctx.fillStyle = "rgba(255,255,255,.02)";
+  for (let i = -2; i < 8; i++) {
+    ctx.beginPath();
+    ctx.moveTo(PX0 + i * 140, PY1); ctx.lineTo(PX0 + i * 140 + 90, PY0);
+    ctx.lineTo(PX0 + i * 140 + 150, PY0); ctx.lineTo(PX0 + i * 140 + 60, PY1);
+    ctx.closePath(); ctx.fill();
   }
   // border + lines
   ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.lineWidth = 3;
@@ -540,17 +710,27 @@ function drawHUD() {
   ctx.font = "bold 18px 'Segoe UI', Arial, sans-serif";
   ctx.fillStyle = S.clock <= 15 && S.state === "play" ? "#ffb020" : "#d8ffe2";
   ctx.fillText("⏱ " + fmtClock(S.clock), CX, 47);
-  // possession bar
+  // possession bar (top) + sprint stamina bar (below it), left side;
+  // labels sit under their bars so they never collide with the team chips
   const tot = Math.max(1, S.possBlue + S.possRed);
-  const bw = 120, bx = 20, by = 20;
-  ctx.fillStyle = "#dc2626"; ctx.fillRect(bx, by, bw, 10);
-  ctx.fillStyle = "#2563eb"; ctx.fillRect(bx, by, bw * (S.possBlue / tot), 10);
+  const bw = 100, bx = 20;
+  ctx.fillStyle = "#dc2626"; ctx.fillRect(bx, 10, bw, 9);
+  ctx.fillStyle = "#2563eb"; ctx.fillRect(bx, 10, bw * (S.possBlue / tot), 9);
   ctx.strokeStyle = "rgba(255,255,255,.5)"; ctx.lineWidth = 1;
-  ctx.strokeRect(bx, by, bw, 10);
-  ctx.fillStyle = "#b9d8c2"; ctx.font = "11px 'Segoe UI', Arial, sans-serif";
-  ctx.textAlign = "left"; ctx.fillText("POSS", bx, by + 22);
+  ctx.strokeRect(bx, 10, bw, 9);
+  ctx.fillStyle = "#b9d8c2"; ctx.font = "bold 10px 'Segoe UI', Arial, sans-serif";
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.fillText("POSS", bx, 25);
+  ctx.fillStyle = "rgba(255,255,255,.18)"; ctx.fillRect(bx, 32, bw, 9);
+  ctx.fillStyle = S.stamina > 50 ? "#4ade80" : S.stamina > 25 ? "#facc15" : "#f87171";
+  ctx.fillRect(bx, 32, bw * (S.stamina / 100), 9);
+  ctx.strokeStyle = "rgba(255,255,255,.5)";
+  ctx.strokeRect(bx, 32, bw, 9);
+  ctx.fillStyle = S.staminaLock ? "#f87171" : "#b9d8c2";
+  ctx.fillText(S.staminaLock ? "STAMINA — REST!" : "STAMINA", bx, 48);
   // shots, right side
   ctx.textAlign = "right";
+  ctx.fillStyle = "#b9d8c2"; ctx.font = "11px 'Segoe UI', Arial, sans-serif";
   ctx.fillText("SHOTS  " + S.shotsBlue + " – " + S.shotsRed, CW - 20, 25);
   ctx.fillText(S.state === "play" ? "LIVE" : S.state.toUpperCase(), CW - 20, 42);
   ctx.textAlign = "center";
@@ -561,6 +741,36 @@ function roundRect(x, y, w, h, r) {
   ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
   ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
 }
+function drawCrowd() {
+  // stands: darker bands in the margins around the pitch
+  ctx.fillStyle = "#0f3d22";
+  ctx.fillRect(0, HUD_H, CW, PY0 - HUD_H);
+  ctx.fillRect(0, PY1, CW, CH - PY1);
+  ctx.fillRect(0, PY0, PX0, PH);
+  ctx.fillRect(PX1, PY0, CW - PX1, PH);
+  // the crowd: coloured dots doing a slow wave
+  for (const d of crowdDots) {
+    const bob = Math.sin(S.time * 3 + d.ph) * 1.3;
+    ctx.fillStyle = d.c;
+    ctx.beginPath(); ctx.arc(d.x, d.y + bob, 3, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function drawPassIndicator() {
+  // dashed line from the ball carrier to the best pass target + a ring
+  // around that teammate, so the player always sees where X will go
+  if (S.state !== "play" || !controlled || ball.dribbler !== controlled) return;
+  const t = bestPassTarget(controlled);
+  if (!t) return;
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,225,77,.85)"; ctx.lineWidth = 2;
+  ctx.setLineDash([6, 6]);
+  ctx.beginPath(); ctx.moveTo(ball.x, ball.y); ctx.lineTo(t.x, t.y); ctx.stroke();
+  ctx.setLineDash([]);
+  const pulse = 6 + Math.sin(S.time * 6) * 2;
+  ctx.strokeStyle = "#ffe14d"; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(t.x, t.y, PLAYER_R + pulse, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+}
 function drawPlayers() {
   // move target marker
   if (moveTarget && S.state === "play") {
@@ -570,39 +780,54 @@ function drawPlayers() {
     ctx.moveTo(moveTarget.x, moveTarget.y - 13); ctx.lineTo(moveTarget.x, moveTarget.y + 13); ctx.stroke();
   }
   for (const p of players) {
+    // goal celebration: the scoring team jumps for joy
+    const jy = (S.state === "goal" && p.team === S.goalScorer)
+      ? -Math.abs(Math.sin(S.time * 9 + p.num * 1.3)) * 9 : 0;
+    const py = p.y + jy;
     // shadow
     ctx.fillStyle = "rgba(0,0,0,.28)";
     ctx.beginPath(); ctx.ellipse(p.x + 3, p.y + 4, PLAYER_R, PLAYER_R * 0.7, 0, 0, Math.PI * 2); ctx.fill();
     // control ring
     if (p === controlled && S.state === "play") {
       ctx.strokeStyle = "#ffe14d"; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.arc(p.x, p.y, PLAYER_R + 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(p.x, py, PLAYER_R + 6, 0, Math.PI * 2); ctx.stroke();
       // arrow above the controlled player
       ctx.fillStyle = "#ffe14d";
       const bob = Math.sin(S.time * 6) * 3;
       ctx.beginPath();
-      ctx.moveTo(p.x, p.y - PLAYER_R - 16 + bob);
-      ctx.lineTo(p.x - 7, p.y - PLAYER_R - 26 + bob);
-      ctx.lineTo(p.x + 7, p.y - PLAYER_R - 26 + bob);
+      ctx.moveTo(p.x, py - PLAYER_R - 16 + bob);
+      ctx.lineTo(p.x - 7, py - PLAYER_R - 26 + bob);
+      ctx.lineTo(p.x + 7, py - PLAYER_R - 26 + bob);
       ctx.closePath(); ctx.fill();
+    }
+    // shot-power meter while charging (floats below the controlled player)
+    if (p === controlled && S.charging && S.state === "play") {
+      const bw2 = 46, bx2 = p.x - bw2 / 2, by2 = py + PLAYER_R + 12;
+      ctx.fillStyle = "rgba(0,0,0,.55)";
+      ctx.fillRect(bx2 - 1, by2 - 1, bw2 + 2, 9);
+      ctx.fillStyle = S.charge > 0.66 ? "#ef4444" : S.charge > 0.33 ? "#f59e0b" : "#4ade80";
+      ctx.fillRect(bx2, by2, bw2 * S.charge, 7);
+      ctx.fillStyle = "#ffffff"; ctx.font = "bold 8px 'Segoe UI', Arial, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("POWER", p.x, by2 - 7);
     }
     // body
     ctx.fillStyle = p.team === "blue" ? "#2563eb" : "#dc2626";
-    ctx.beginPath(); ctx.arc(p.x, p.y, PLAYER_R, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x, py, PLAYER_R, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(p.x, p.y, PLAYER_R, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(p.x, py, PLAYER_R, 0, Math.PI * 2); ctx.stroke();
     // facing tick
     ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.moveTo(p.x, p.y);
-    ctx.lineTo(p.x + p.fx * (PLAYER_R + 4), p.y + p.fy * (PLAYER_R + 4)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(p.x, py);
+    ctx.lineTo(p.x + p.fx * (PLAYER_R + 4), py + p.fy * (PLAYER_R + 4)); ctx.stroke();
     // number
     ctx.fillStyle = "#ffffff"; ctx.font = "bold 12px 'Segoe UI', Arial, sans-serif";
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(String(p.num), p.x, p.y + 0.5);
+    ctx.fillText(String(p.num), p.x, py + 0.5);
     // GK gloves marker
     if (p.role === "GK") {
       ctx.fillStyle = "#ffe14d"; ctx.font = "bold 9px 'Segoe UI', Arial, sans-serif";
-      ctx.fillText("GK", p.x, p.y - PLAYER_R - 8);
+      ctx.fillText("GK", p.x, py - PLAYER_R - 8);
     }
   }
 }
@@ -639,24 +864,46 @@ function overlayPanel(title, lines, foot) {
 function render() {
   ctx.clearRect(0, 0, CW, CH);
   drawHUD();
+  drawCrowd();
   drawPitch();
+  drawPassIndicator();
   drawPlayers();
   drawBall();
+  if (S.msgTimer > 0 && S.state === "play") {
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#ffe14d"; ctx.font = "bold 22px 'Segoe UI', Arial, sans-serif";
+    ctx.fillText(S.msg, CX, PY0 + 26);
+  }
   if (S.state === "title") {
     overlayPanel("KICKOFF CLASH", [
       "5-a-side soccer — you are BLUE, attacking the right goal.",
       "Outscore the red AI before the 2:00 clock runs out.",
-      "Move: WASD / Arrows  •  Sprint: Shift  •  Shoot: Space  •  Pass: X",
+      "Move: WASD / Arrows  •  Sprint: Shift (drains stamina)  •  Pass: X",
+      "Hold SPACE to charge a shot, release to shoot — full power beats the keeper!",
       "Click the pitch to run there — click while you have the ball to pass there.",
       "First to the most goals when the whistle blows wins.",
     ], "▶  Press ENTER or CLICK to kick off  ◀");
   } else if (S.state === "goal") {
+    // confetti over the celebration
+    for (const c of S.confetti) {
+      ctx.save();
+      ctx.translate(c.x, c.y); ctx.rotate(c.life * 3);
+      ctx.globalAlpha = clamp(c.life, 0, 1);
+      ctx.fillStyle = c.c;
+      ctx.fillRect(-c.s / 2, -c.s / 4, c.s, c.s / 2);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillStyle = "rgba(4,20,10,.45)";
     ctx.fillRect(0, CY - 70, CW, 140);
+    const pulse = 1 + 0.05 * Math.sin(S.time * 10);
+    ctx.save();
+    ctx.translate(CX, CY - 14); ctx.scale(pulse, pulse);
     ctx.fillStyle = S.goalScorer === "blue" ? "#7db4ff" : "#ff8a8a";
     ctx.font = "bold 46px 'Segoe UI', Arial, sans-serif";
-    ctx.fillText(S.goalMsg, CX, CY - 14);
+    ctx.fillText(S.goalMsg, 0, 0);
+    ctx.restore();
     ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px 'Segoe UI', Arial, sans-serif";
     ctx.fillText("BLUE " + S.scoreBlue + "  –  " + S.scoreRed + " RED", CX, CY + 34);
   } else if (S.state === "paused") {
@@ -668,6 +915,7 @@ function render() {
     overlayPanel("FULL TIME — " + resultText(), [
       "Final score:  BLUE " + S.scoreBlue + "  –  " + S.scoreRed + " RED",
       "Shots:  BLUE " + S.shotsBlue + "  –  " + S.shotsRed + " RED",
+      "Saves:  BLUE " + S.savesBlue + "  –  " + S.savesRed + " RED",
       "Possession:  BLUE " + possPct + "%  –  RED " + (100 - possPct) + "%",
       "Thanks for playing Kickoff Clash!",
     ], "Press R to play again");
@@ -701,10 +949,20 @@ window.addEventListener("keydown", (e) => {
   }
   if (e.code === "KeyM") { S.muted = !S.muted; return; }
   if (S.state !== "play") return;
-  if (e.code === "Space" && controlled) shoot(controlled);
+  // hold Space to charge a shot, release to shoot
+  if (e.code === "Space" && controlled && ball.dribbler === controlled && !S.charging) {
+    S.charging = true; S.charge = 0;
+  }
   if (e.code === "KeyX" && controlled) passBall(controlled);
 });
-window.addEventListener("keyup", (e) => { keys[e.code] = false; });
+window.addEventListener("keyup", (e) => {
+  keys[e.code] = false;
+  if (e.code === "Space" && S.charging) {
+    const c = S.charge;
+    S.charging = false; S.charge = 0;
+    if (S.state === "play" && controlled && ball.dribbler === controlled) shoot(controlled, c);
+  }
+});
 
 // ---- boot + game loop -------------------------------------------------------
 players = makePlayers();
@@ -732,6 +990,12 @@ window.__game = {
   get ballSpeed() { return Math.hypot(ball.vx, ball.vy); },
   get shotsBlue() { return S.shotsBlue; },
   get shotsRed() { return S.shotsRed; },
+  get stamina() { return S.stamina; },
+  get charge() { return S.charge; },
+  get charging() { return S.charging; },
+  get savesBlue() { return S.savesBlue; },
+  get savesRed() { return S.savesRed; },
+  get confetti() { return S.confetti.length; },
   get controlledNum() { return controlled ? controlled.num : null; },
   get dribbler() { return ball.dribbler ? ball.dribbler.team + "#" + ball.dribbler.num : null; },
   debug: {
@@ -740,6 +1004,7 @@ window.__game = {
     setScore(a, b) { S.scoreBlue = a; S.scoreRed = b; },
     forceGoal(team) { onGoal(team); },
     teleportBall(x, y) { ball.dribbler = null; ball.x = x; ball.y = y; ball.vx = 0; ball.vy = 0; },
+    setBall(x, y, vx, vy) { ball.dribbler = null; ball.x = x; ball.y = y; ball.vx = vx; ball.vy = vy; },
   },
 };
 </script>
